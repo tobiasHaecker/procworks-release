@@ -1,0 +1,113 @@
+{{- /*
+Scheduled datensicherung. Runs backup-once.sh once per schedule against the
+external PostgreSQL (connection derived from the same DATABASE_URL secret as the
+API -- single source of truth; lib.sh parses it into PG* variables). Writes to
+the backups PVC and applies GFS retention. concurrencyPolicy: Forbid ensures two
+dumps never overlap. The scripts come from the read-only ConfigMap.
+*/ -}}
+{{- if .Values.backup.enabled }}
+{{- /*
+Encryption needs gpg, and the plain Alpine image of PostgreSQL -- the default
+of this chart -- has none: every run of the job would fail. Refused here, where
+the operator sees it, instead of in a log nobody reads. Refused as well: the
+official image without a tag, because its name does not say which variant it is.
+Any other image is taken as it is: the chart sees a name, not what is inside, so
+it cannot recognise a copy in another registry. A job whose image lacks gpg
+after all writes no backup and fails with that reason.
+*/ -}}
+{{- if and .Values.backup.passphraseSecret (regexMatch "^((index\\.|registry-1\\.)?docker\\.io/)?(library/)?postgres(:[^@]*alpine[^@]*)?(@.*)?$" .Values.backup.image) }}
+{{- fail "backup.passphraseSecret is set, but backup.image is the plain PostgreSQL image, either the variant without gpg or without a tag that says which variant it is: no encrypted backup could be relied on. Build and push deploy/backup/Dockerfile and name that image in backup.image." }}
+{{- end }}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "procworks.backup.fullname" . }}
+  labels:
+    {{- include "procworks.labels" . | nindent 4 }}
+    app.kubernetes.io/component: backup
+spec:
+  schedule: {{ .Values.backup.schedule | quote }}
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: {{ .Values.backup.startingDeadlineSeconds }}
+  successfulJobsHistoryLimit: {{ .Values.backup.successfulJobsHistoryLimit }}
+  failedJobsHistoryLimit: {{ .Values.backup.failedJobsHistoryLimit }}
+  jobTemplate:
+    metadata:
+      labels:
+        {{- include "procworks.labels" . | nindent 8 }}
+        app.kubernetes.io/component: backup
+    spec:
+      backoffLimit: 1
+      template:
+        metadata:
+          labels:
+            {{- include "procworks.labels" . | nindent 12 }}
+            app.kubernetes.io/component: backup
+        spec:
+          restartPolicy: OnFailure
+          automountServiceAccountToken: {{ .Values.automountServiceAccountToken | default false }}
+          {{- with .Values.backup.podSecurityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          containers:
+            - name: backup
+              image: {{ .Values.backup.image | quote }}
+              imagePullPolicy: {{ .Values.backup.pullPolicy }}
+              {{- with .Values.backup.securityContext }}
+              securityContext:
+                {{- toYaml . | nindent 16 }}
+              {{- end }}
+              command: ["/bin/sh", "/opt/backup/backup-once.sh"]
+              env:
+                - name: DATABASE_URL
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ include "procworks.database.secretName" . }}
+                      key: {{ .Values.database.secretKey }}
+                - name: BACKUP_DIR
+                  value: /backups
+                - name: BACKUP_KEEP_DAILY
+                  value: {{ .Values.backup.keepDaily | quote }}
+                - name: BACKUP_KEEP_WEEKLY
+                  value: {{ .Values.backup.keepWeekly | quote }}
+                - name: BACKUP_KEEP_MONTHLY
+                  value: {{ .Values.backup.keepMonthly | quote }}
+                - name: PROCWORKS_VERSION
+                  value: {{ .Chart.AppVersion | quote }}
+                {{- if .Values.backup.passphraseSecret }}
+                - name: BACKUP_PASSPHRASE
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ .Values.backup.passphraseSecret }}
+                      key: passphrase
+                {{- end }}
+              volumeMounts:
+                - name: scripts
+                  mountPath: /opt/backup
+                  readOnly: true
+                - name: backups
+                  mountPath: /backups
+                # Temporary files of the scripts: the root file system is
+                # read-only.
+                - name: tmp
+                  mountPath: /tmp
+                {{- with .Values.backup.extraVolumeMounts }}
+                {{- toYaml . | nindent 16 }}
+                {{- end }}
+              resources:
+                {{- toYaml .Values.backup.resources | nindent 16 }}
+          volumes:
+            - name: scripts
+              configMap:
+                name: {{ include "procworks.backup.configMapName" . }}
+                defaultMode: 0555
+            - name: backups
+              persistentVolumeClaim:
+                claimName: {{ include "procworks.backup.pvcName" . }}
+            - name: tmp
+              emptyDir: {}
+            {{- with .Values.backup.extraVolumes }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+{{- end }}

@@ -1,0 +1,178 @@
+# SPDX-License-Identifier: BUSL-1.1
+# Reverse proxy + TLS + static web serving for ProcWorks (roadmap step 16).
+#
+# Caddy serves the SPA static assets from /srv and reverse-proxies the API under
+# the same origin at /api/*, so the browser talks to a single host over HTTPS.
+# Caddy obtains and renews certificates automatically (Let's Encrypt) when a
+# public domain + email are configured.
+#
+# Configuration via environment variables (see deploy/docker-compose.full.yml):
+#   SITE_ADDRESS  - the site address Caddy listens on.
+#                   * ":80"            -> plain HTTP (local test only, default):
+#                                         logins travel unencrypted
+#                   * "example.com"    -> automatic HTTPS via Let's Encrypt,
+#                                         plain HTTP is redirected, HSTS is sent
+#   API_UPSTREAM  - host:port of the API service (default "api:8000").
+#   ACME_EMAIL    - contact email for the ACME/Let's Encrypt account.
+#   PROCWORKS_MAX_BODY_BYTES - largest request body in bytes, as a whole
+#                   number without a unit (default 1048576 = 1 MiB). The API
+#                   server reads the same variable, so one number bounds both
+#                   layers. A larger request is answered 413 here and never
+#                   reaches the API.
+#   CSP_CONNECT_SRC - which other servers the web client may contact from the
+#                   browser, besides this one: addresses separated by spaces
+#                   ("https://login.example.com"), or "self" for none. Unset or
+#                   empty = any server over HTTPS ("https:").
+#   CADDY_TRUSTED_PROXIES - proxies in front of Caddy whose X-Forwarded-For it
+#                   believes: ranges separated by spaces ("10.0.0.5 10.1.0.0/16")
+#                   or "private_ranges". Empty (default) = nobody: Caddy passes
+#                   the address it saw itself, as before. Set it only when a
+#                   proxy of your own forwards to Caddy; otherwise every user
+#                   arrives as that proxy's address and the login lock per
+#                   address hits all of them together.
+
+{
+	# A contact email is only used for ACME/Let's Encrypt in HTTPS mode. Provide a
+	# harmless placeholder default so the config still parses when ACME_EMAIL is
+	# empty/unset (e.g. local ":80" HTTP testing). A real address overrides it.
+	email {$ACME_EMAIL:admin@example.invalid}
+
+	# With a name that gets a certificate of Caddy's own internal authority
+	# (e.g. "localhost"), Caddy would install that authority into the trust
+	# store of this container -- of no use to any browser, and not possible on
+	# the read-only file system the bundled stack runs this container with.
+	# The authority's certificate stays under /data/caddy/pki/ for whoever
+	# wants to trust it.
+	skip_install_trust
+
+	# Whose X-Forwarded-For Caddy believes (see CADDY_TRUSTED_PROXIES above).
+	# An empty list trusts nobody -- the behaviour before the setting existed.
+	servers {
+		trusted_proxies static {$CADDY_TRUSTED_PROXIES:}
+
+		# A request has this long to arrive completely; then its connection
+		# ends. It is the outer bound for every request, whatever its size
+		# and address. The API server is stricter with the larger bodies it
+		# holds (30 s for each MiB of the permitted size) and answers those
+		# itself, with a code the web client words -- so this time stays
+		# longer than that. It does not limit how long an answer takes.
+		#
+		# Deliberately no "request_buffers" below: this server passes a body
+		# on as it arrives and holds next to nothing of it. Collected here,
+		# the bodies of many slow senders would take their full size each,
+		# with nothing that bounds them together; the API server does bound
+		# them together and lets the slow ones give way.
+		timeouts {
+			read_body 5m
+		}
+	}
+}
+
+# What every answer carries, whoever gives it: the web client, the API server
+# or Caddy itself (an error page). Imported in two places below, because the
+# headers of the site do not reach an answer Caddy makes for an error.
+# Keep the list identical to procworks.api.SITE_SECURITY_HEADERS (the
+# container that serves the web client without Caddy); a test compares both.
+(site_headers) {
+	header {
+		X-Content-Type-Options nosniff
+		Referrer-Policy strict-origin-when-cross-origin
+		-Server
+	}
+}
+
+{$SITE_ADDRESS::80} {
+	encode gzip
+
+	# No request is larger than this, whatever its path: the body is cut off
+	# here, before it reaches the API server. The number is the API server's
+	# own limit (same variable, same default): the server sizes it by the
+	# memory a request of that size costs it, and a larger limit here would
+	# let through what the server then has to take in and refuse. Directly in
+	# the site block on purpose -- inside a "handle" it would cover that path
+	# only.
+	request_body {
+		max_size {$PROCWORKS_MAX_BODY_BYTES:1048576}
+	}
+
+	# API: strip the /api prefix and forward to the stateless API server. The
+	# address "/api" itself belongs to it as well: the web client answers under
+	# no address of the API.
+	@api path /api /api/*
+	handle @api {
+		uri strip_prefix /api
+		reverse_proxy {$API_UPSTREAM:api:8000}
+	}
+
+	# Everything else: serve the SPA static assets.
+	#
+	# Browser hardening for the app itself:
+	# CSP and X-Frame-Options sit HERE, not in the global header block, because
+	# the API's Swagger page (/api/docs, only in the open development mode)
+	# loads scripts from a CDN and would break.
+	# Keep the CSP identical to procworks.api.SPA_SECURITY_HEADERS (the demo
+	# container serves the SPA without Caddy); a test compares both.
+	#   style-src 'unsafe-inline': the client sets style attributes via el().
+	#   connect-src               : this server and what CSP_CONNECT_SRC names
+	#     (by default https:, for the token address of a company login).
+	# Cache-Control no-cache: the client consists of several scripts that must
+	# come from the same version. The browser may keep them, but has to revalidate
+	# (ETag -> 304) on every load instead of reusing files of an older version.
+	#
+	# The setting is read while the server runs (env.CSP_CONNECT_SRC), never
+	# pasted into this file: whatever it holds, it stays a value and cannot
+	# change the configuration. The first line that fits decides:
+	#   unset or empty     -> the default,
+	#   "self"             -> this server only (the word without the quotes that
+	#                         an .env file would remove),
+	#   a list of sources  -> that list; no character that ends the directive or
+	#                         the policy (; , ") is part of one,
+	#   anything else      -> this server only. A value that cannot be read never
+	#                         opens more than the operator meant to allow.
+	handle {
+		map {env.CSP_CONNECT_SRC} {csp_connect_src} {
+			"" "https:"
+			"self" "'self'"
+			"~^[A-Za-z0-9'*:/.%_\[\] -]+$" "${0}"
+			default "'self'"
+		}
+		root * /srv
+		try_files {path} /index.html
+		file_server
+		header {
+			Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' {csp_connect_src}; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'"
+			X-Frame-Options DENY
+			Cache-Control "no-cache"
+		}
+	}
+
+	import site_headers
+
+	# HSTS: once a browser has reached this site over HTTPS, it refuses plain
+	# HTTP for it for a year -- no downgrade on a later visit. Sent ONLY on
+	# requests that arrived over TLS (matcher below): with SITE_ADDRESS ":80"
+	# there is no TLS, so the header never goes out and plain-HTTP operation
+	# (local test, or TLS ending at a proxy of your own in front) is untouched.
+	# A proxy that ends TLS in front of this server has to send the header
+	# itself. Deliberately without includeSubDomains/preload: other hosts of
+	# the operator's domain are none of this server's business.
+	@over_tls protocol https
+	header @over_tls Strict-Transport-Security "max-age=31536000"
+
+	# A request above the limit is answered in the form the API server uses
+	# for the same refusal (code and limit in bytes): the web client words it
+	# from its message catalogue, so the person reads the same sentence
+	# whichever layer refused -- for an empty 413 it would have nothing but
+	# the word "Fehler". "message" is the sentence for a client that does not
+	# know the code. Every other error keeps Caddy's own answer, an empty body
+	# (the client tells an outage by a 502/503/504 without a JSON body), and
+	# only gets the headers of the site.
+	handle_errors 413 {
+		import site_headers
+		header Content-Type application/json
+		respond `{"detail":{"message":"Die Anfrage ist zu groß: Der Server nimmt höchstens {$PROCWORKS_MAX_BODY_BYTES:1048576} Bytes je Anfrage an.","code":"REQ.too-large","params":{"limit_bytes":{$PROCWORKS_MAX_BODY_BYTES:1048576}}}}` 413
+	}
+	handle_errors {
+		import site_headers
+	}
+}

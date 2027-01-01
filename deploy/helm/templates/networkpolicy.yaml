@@ -1,0 +1,91 @@
+{{- /*
+Optional NetworkPolicies (networkPolicy.enabled, default off; they need a
+network plugin that enforces policies). Only incoming connections are
+restricted:
+  * API pods: from the web pods of this release, plus networkPolicy.apiFrom.
+  * Web pods: on their port from networkPolicy.webFrom; empty = from anybody.
+  * Backup and restore jobs: from nobody.
+Connections from the node a pod runs on (the probes of the kubelet) are
+always allowed by Kubernetes. Outgoing connections stay as they are: the
+database is external, and mail server and webhook targets are the operator's.
+Without the values block (an upgrade that reuses the values of an earlier
+chart version) nothing is rendered.
+*/ -}}
+{{- $policy := .Values.networkPolicy | default dict }}
+{{- if $policy.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "procworks.api.fullname" . }}
+  labels:
+    {{- include "procworks.labels" . | nindent 4 }}
+    app.kubernetes.io/component: api
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "procworks.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: api
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ include "procworks.name" . }}
+              app.kubernetes.io/instance: {{ .Release.Name }}
+              app.kubernetes.io/component: web
+        {{- with $policy.apiFrom }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: http
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "procworks.web.fullname" . }}
+  labels:
+    {{- include "procworks.labels" . | nindent 4 }}
+    app.kubernetes.io/component: web
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "procworks.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: web
+  policyTypes:
+    - Ingress
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: http
+      {{- with $policy.webFrom }}
+      from:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "procworks.backup.fullname" . }}
+  labels:
+    {{- include "procworks.labels" . | nindent 4 }}
+    app.kubernetes.io/component: backup
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app.kubernetes.io/instance
+        operator: In
+        values:
+          - {{ .Release.Name }}
+      - key: app.kubernetes.io/component
+        operator: In
+        values:
+          - backup
+          - backup-restore
+  policyTypes:
+    - Ingress
+  ingress: []
+{{- end }}

@@ -1,0 +1,322 @@
+# Default values for the procworks chart.
+# Override per environment with `-f my-values.yaml` or `--set`.
+
+nameOverride: ""
+fullnameOverride: ""
+
+image:
+  registry: ghcr.io
+  # Default: the published release images ghcr.io/tobiashaecker/procworks-api
+  # and ghcr.io/tobiashaecker/procworks-web. Registry paths must be lowercase.
+  apiRepository: tobiashaecker/procworks-api
+  webRepository: tobiashaecker/procworks-web
+  # Own registry or mirror: either set apiRepository/webRepository, or set a
+  # common prefix here -- the chart then uses <repository>-api and
+  # <repository>-web (e.g. "my-org/procworks"). It wins over the two above.
+  repository: ""
+  # Image tags default to the chart appVersion unless overridden here.
+  apiTag: ""
+  webTag: ""
+  pullPolicy: IfNotPresent
+
+# Largest request body in bytes, for the web pods and the API pods alike
+# (PROCWORKS_MAX_BODY_BYTES; a whole number without a unit, 65536 to
+# 1073741824, default 1 MiB). A larger request is answered 413. The memory a
+# request costs the API grows faster than its size, so raise
+# api.resources.limits.memory together with this value and try the largest
+# import you expect once. An Ingress in front usually has a limit of its
+# own (ingress-nginx: annotation proxy-body-size, default 1m); the smallest
+# one counts. The header fields of a request are bounded separately and
+# fixed: 64 KiB at the API server, about 20 KiB at the bundled web server.
+maxBodyBytes: "1048576"
+
+# No pod of this chart talks to the Kubernetes API, so none gets the token of
+# its service account mounted. Set to true only for a tool inside the pods
+# that needs the token.
+automountServiceAccountToken: false
+
+# ---------------------------------------------------------------------------
+# API server (stateless). Reads/writes PostgreSQL.
+# ---------------------------------------------------------------------------
+api:
+  # One API process by default. More are possible -- new ids are reserved
+  # atomically in the database, so two processes never hand out the same id --
+  # but the login throttle counts failed attempts per process, so it is
+  # exact only with one. Raise it only when one process is not enough.
+  # Database connections: each API process opens at most
+  # PROCWORKS_DB_POOL_SIZE + PROCWORKS_DB_MAX_OVERFLOW connections (default
+  # 10 + 10 = 20, settable via envFromSecret). Keep
+  # replicaCount x (pool size + overflow) below PostgreSQL's max_connections
+  # (default 100) and leave room for the backup job and admin tools.
+  replicaCount: 1
+  # Update strategy of the API pods. Recreate (default) stops every old pod
+  # before the new version starts: an older process does not know what an
+  # update introduces (conditional saves, the lock of the audit chain, shared
+  # reservations) and, running side by side with the new one on the same
+  # database, would overwrite concurrent changes and append to the audit
+  # chain without the lock. The price is a short downtime during the update.
+  # Use RollingUpdate only for an update you know to be compatible; then
+  # old and new pods run side by side, so count one extra pod for the
+  # connection budget above.
+  strategy:
+    type: Recreate
+  port: 8000
+  # Authentication mode for the API boundary. Production default is "password"
+  # (username/password login with coarse RBAC); use "open" only for throwaway
+  # demos -- it grants every role without authentication. On a fresh store a
+  # default 'admin' account is auto-created and its one-off password is written
+  # to the API pod log; log in and change it on first use.
+  authMode: password
+  # Optional: reference a Secret with `login` and `password` keys to pin a known
+  # initial admin instead of the auto-generated one. Leave empty to use the
+  # logged auto-generated password.
+  adminSecret: ""
+  # Optional: name of a Secret whose keys become environment variables of the
+  # API, e.g. PROCWORKS_SMTP_HOST, PROCWORKS_SMTP_PORT, PROCWORKS_SMTP_USER,
+  # PROCWORKS_SMTP_PASSWORD, PROCWORKS_MAIL_FROM (e-mail notifications; the
+  # mail server's certificate is checked, PROCWORKS_SMTP_TLS_INSECURE=1 is the
+  # explicit exception) or
+  # PROCWORKS_TOKENS_JSON (machine tokens with role "integration" for workers)
+  # or the signing secrets of webhooks and push targets under names of your own
+  # (<NAME>_SECRET) and PROCWORKS_SECRET_REFS (the names that may be used as
+  # such, comma-separated, exhaustive; empty = the naming rule of the
+  # integration guide, an entry that cannot be used stops the start)
+  # or the limits for outbound connections: PROCWORKS_WEBHOOK_ALLOWLIST (host
+  # names webhooks may reach), PROCWORKS_EGRESS_DENY=1 (none at all) and
+  # PROCWORKS_EGRESS_REQUIRE_HTTPS=1 (https:// targets only; default off)
+  # or PROCWORKS_TRUSTED_PROXIES (whose X-Forwarded-For the login throttle
+  # believes; default "private" = the in-cluster web pods) or
+  # PROCWORKS_DB_POOL_SIZE / PROCWORKS_DB_MAX_OVERFLOW / PROCWORKS_DB_POOL_TIMEOUT
+  # (database connection pool per API process, defaults 10 / 10 / 30 s) or
+  # PROCWORKS_DB_STATEMENT_TIMEOUT (seconds one SQL statement may run before
+  # the database cancels it and the request answers 503; default 30, 0 = off) or
+  # PROCWORKS_ESCALATION_SWEEP_SECONDS (seconds between two background
+  # escalation sweeps, default 60, 0 = off, else 1 to 86400; every replica may run it, a stage
+  # still fires once) or PROCWORKS_IDEMPOTENCY_SECRET (at least 32 characters,
+  # the same on every replica; unset = a random secret kept in the database).
+  envFromSecret: ""
+  # Whose X-Forwarded-For the API believes (PROCWORKS_TRUSTED_PROXIES):
+  # addresses or networks separated by commas. Empty = every private address,
+  # which is right as long as nobody but the web pods reaches the API. Set it
+  # together with web.trustedProxies: the network of your web pods AND the
+  # proxies named there -- otherwise a computer with a private address counts
+  # as a proxy as well. Example: "10.42.0.0/16" when both run in that network.
+  trustedProxies: ""
+  # Rights of the API pods: the unprivileged user of the image (uid 10001),
+  # no capability, no way to gain privileges, a read-only file system (/tmp
+  # is an emptyDir) and the default seccomp profile of the container runtime.
+  # Change only where the platform requires it, e.g. remove runAsUser and
+  # runAsGroup where the platform assigns the user id itself.
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    runAsGroup: 10001
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop: ["ALL"]
+  # Optional: further volumes of the API pods and where to mount them, e.g. a
+  # ConfigMap with the certificate authority of your mail server
+  # (PROCWORKS_SMTP_CA_FILE then names the mounted file).
+  extraVolumes: []
+  extraVolumeMounts: []
+  # DATABASE_URL is read from a Kubernetes Secret (never hard-code credentials).
+  # When `database.createSecret` is true the chart creates it from
+  # `database.url`; otherwise set `database.existingSecret` to your own secret.
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+  # Liveness uses the public /health endpoint, readiness /ready (database included).
+
+# ---------------------------------------------------------------------------
+# Web GUI + reverse proxy (Caddy). Serves the SPA and proxies /api to the API.
+# ---------------------------------------------------------------------------
+web:
+  replicaCount: 2
+  port: 80
+  # Port the web server listens on inside the pod, when it is to differ from
+  # the Service port above; empty = the same as `port`.
+  containerPort: ""
+  # host:port of the API service is wired automatically from the chart name.
+  # Proxies in front of the web pods whose X-Forwarded-For the web server
+  # believes (CADDY_TRUSTED_PROXIES): addresses or networks separated by
+  # spaces, such as 10.42.0.0/16. Empty = none. Behind an Ingress, name the
+  # network of the ingress controller: the server then sees the address of each
+  # user, and the login throttle counts per user address instead of treating
+  # everybody as the one address of the ingress controller. Set
+  # api.trustedProxies as well (above).
+  trustedProxies: ""
+  # Which other servers the web client may contact from the browser, besides
+  # its own (CSP_CONNECT_SRC): addresses separated by spaces, or self for none.
+  # Empty = any server over HTTPS. Recommended: self with the password login;
+  # with a company login the address of the login service, e.g.
+  # https://login.example.com (host of PROCWORKS_JWT_TOKEN_URL).
+  connectSrc: ""
+  # Rights of the web pods: of all capabilities only the one to bind port 80,
+  # no way to gain privileges, a read-only file system (/data, /config and
+  # /tmp are emptyDirs) and the default seccomp profile. The web server runs
+  # as root, as the image does. To run it as an unprivileged user, let it
+  # listen on a port above 1023 and name the user:
+  #   containerPort: 8080
+  #   podSecurityContext: {runAsNonRoot: true, runAsUser: 65532, runAsGroup: 65532,
+  #                        seccompProfile: {type: RuntimeDefault}}
+  #   securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true,
+  #                     capabilities: {drop: ["ALL"], add: null}}
+  podSecurityContext:
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop: ["ALL"]
+      add: ["NET_BIND_SERVICE"]
+  resources:
+    requests:
+      cpu: 25m
+      memory: 64Mi
+    limits:
+      cpu: 250m
+      memory: 256Mi
+
+# ---------------------------------------------------------------------------
+# Out-of-the-box datensicherung (operator guide: docs/Betriebs-Backup-Leitfaden.md).
+# A CronJob takes one consistent pg_dump per day into a PVC, with GFS retention.
+# The scripts are loaded from a ConfigMap (deploy/helm/files/backup/*.sh) -- no
+# image rebuild needed. The image only has to carry pg_dump/pg_restore/psql.
+# ---------------------------------------------------------------------------
+backup:
+  enabled: true
+  # Image providing pg_dump/pg_restore/psql. Match the server's major version.
+  # Pinned to one build of the tag (all platforms); it moves with the chart.
+  image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
+  pullPolicy: IfNotPresent
+  schedule: "0 2 * * *"          # CronJob schedule (cluster timezone / UTC)
+  keepDaily: 14                  # Grandfather-Father-Son retention
+  keepWeekly: 8
+  keepMonthly: 6
+  # CronJob safety knobs.
+  startingDeadlineSeconds: 3600  # skip a run missed by more than 1h
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  storage:
+    size: 10Gi
+    storageClass: ""             # "" = cluster default StorageClass
+    existingClaim: ""            # set to reuse an existing PVC instead
+  # Optional symmetric encryption at rest (GnuPG): reference a Secret with a
+  # `passphrase` key. The default postgres image has no gpg, so this needs a
+  # `backup.image` that includes it (build & push deploy/backup/Dockerfile,
+  # = postgres:16-alpine + gnupg); with the default image the chart refuses to
+  # render. A readable copy of the backup is never written to the volume.
+  passphraseSecret: ""
+  # Rights of the backup and restore jobs: root, as the image runs and as the
+  # files of an existing backup volume are owned -- but of all capabilities
+  # only the file rights needed on that volume, no way to gain privileges, a
+  # read-only file system (/tmp is an emptyDir) and the default seccomp
+  # profile.
+  podSecurityContext:
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop: ["ALL"]
+      add: ["CHOWN", "DAC_OVERRIDE", "FOWNER"]
+  # Optional: further volumes of the backup and restore jobs and where to
+  # mount them, e.g. the certificate authority that sslrootcert in the
+  # database URL names.
+  extraVolumes: []
+  extraVolumeMounts: []
+  resources:
+    requests:
+      cpu: 25m
+      memory: 64Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+  # One-off restore Job. Rendered only when enabled (keep it false in normal
+  # operation). It replaces the whole database, so nothing may write meanwhile:
+  #   # 1. stop the API and wait until its pods are gone
+  #   kubectl scale deploy/<release>-procworks-api --replicas=0
+  #   # 2. restore. -f: without your own values the upgrade would reset them to
+  #   #    the defaults. api.replicaCount=0: the upgrade would start the API
+  #   #    again otherwise (the chart refuses that). force: the database of an
+  #   #    existing installation is never empty.
+  #   helm upgrade <release> ./deploy/helm -f <own-values.yaml> \
+  #       --set api.replicaCount=0 \
+  #       --set backup.restore.enabled=true --set backup.restore.force=true \
+  #       --set backup.restore.file=procworks-2026-07-01T02-00.dump
+  #   # 3. once the job has completed: remove it and start the API again
+  #   #    (it migrates the database itself)
+  #   helm upgrade <release> ./deploy/helm -f <own-values.yaml>
+  # (-n <namespace> if the release lives elsewhere; with fullnameOverride the
+  # deployment is <fullnameOverride>-api)
+  restore:
+    enabled: false
+    file: ""                     # dump filename to restore; "" = newest (--latest)
+    force: false                 # override non-empty-DB / connected-clients guards
+
+# ---------------------------------------------------------------------------
+# External PostgreSQL (the chart does not bundle a database).
+# ---------------------------------------------------------------------------
+# In the URL, special characters of user name or password are percent-encoded
+# (%40 for "@", %3A for ":", %2F for "/"). The backup job reads the same URL
+# the way the API does, including what it says about the connection
+# (e.g. ?sslmode=verify-full).
+database:
+  createSecret: true
+  # Used only when createSecret is true. The default names the account of a
+  # local test database (process/process) -- publicly known. For production
+  # keep the URL in a Secret of your own (createSecret: false, existingSecret)
+  # with an account and password of your own.
+  url: "postgresql+psycopg://process:process@postgres:5432/procworks"
+  # Used when createSecret is false: reference an existing secret with a
+  # DATABASE_URL key.
+  existingSecret: ""
+  secretKey: DATABASE_URL
+
+# ---------------------------------------------------------------------------
+# Ingress / TLS. With Caddy already terminating TLS you may instead expose the
+# web Service via LoadBalancer; the Ingress is provided for cluster-standard
+# setups (e.g. ingress-nginx + cert-manager).
+# ---------------------------------------------------------------------------
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  host: process.example.com
+  # TLS for the Ingress: with it, logins and session tokens are encrypted
+  # between the browser and the cluster. Enable it (with a certificate in
+  # secretName) unless TLS ends in front of the Ingress.
+  tls:
+    enabled: false
+    secretName: procworks-tls
+
+# ---------------------------------------------------------------------------
+# Optional NetworkPolicy (needs a network plugin that enforces policies).
+# Enabled, the API pods accept connections only from the web pods, the backup
+# and restore jobs accept none, and the web pods accept connections on their
+# port from the peers in webFrom. Outgoing connections are not restricted
+# (database, mail server, webhooks).
+# ---------------------------------------------------------------------------
+networkPolicy:
+  enabled: false
+  # Who may reach the web pods, written as the "from" list of a NetworkPolicy.
+  # Empty = anybody. To admit only the ingress controller, e.g.:
+  #   webFrom:
+  #     - namespaceSelector:
+  #         matchLabels:
+  #           kubernetes.io/metadata.name: ingress-nginx
+  webFrom: []
+  # Who besides the web pods may reach the API pods directly, same form --
+  # e.g. workers in the cluster that call the API service instead of the web
+  # service.
+  apiFrom: []

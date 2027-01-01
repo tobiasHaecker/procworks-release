@@ -1,0 +1,83 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "procworks.web.fullname" . }}
+  labels:
+    {{- include "procworks.labels" . | nindent 4 }}
+    app.kubernetes.io/component: web
+spec:
+  replicas: {{ .Values.web.replicaCount }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "procworks.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: web
+  template:
+    metadata:
+      labels:
+        {{- include "procworks.labels" . | nindent 8 }}
+        app.kubernetes.io/component: web
+    spec:
+      automountServiceAccountToken: {{ .Values.automountServiceAccountToken | default false }}
+      {{- with .Values.web.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: web
+          image: {{ include "procworks.web.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- with .Values.web.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.web.containerPort | default .Values.web.port }}
+          env:
+            # When an Ingress already terminates TLS, Caddy serves plain HTTP.
+            - name: SITE_ADDRESS
+              value: ":{{ .Values.web.containerPort | default .Values.web.port }}"
+            - name: API_UPSTREAM
+              value: "{{ include "procworks.api.fullname" . }}:{{ .Values.api.port }}"
+            # The same limit as in the API pods (values: maxBodyBytes).
+            - name: PROCWORKS_MAX_BODY_BYTES
+              value: {{ .Values.maxBodyBytes | default 1048576 | int64 | quote }}
+            # Proxies whose X-Forwarded-For is believed (values:
+            # web.trustedProxies); empty = none.
+            - name: CADDY_TRUSTED_PROXIES
+              value: {{ .Values.web.trustedProxies | default "" | quote }}
+            # Servers the web client may contact besides its own (values:
+            # web.connectSrc); empty = any over HTTPS.
+            - name: CSP_CONNECT_SRC
+              value: {{ .Values.web.connectSrc | default "" | quote }}
+          livenessProbe:
+            httpGet:
+              path: /
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            {{- toYaml .Values.web.resources | nindent 12 }}
+          volumeMounts:
+            # The only writable paths: the root file system is read-only.
+            # The web server keeps its state under /data and /config.
+            - name: data
+              mountPath: /data
+            - name: config
+              mountPath: /config
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: data
+          emptyDir: {}
+        - name: config
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
